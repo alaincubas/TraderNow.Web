@@ -1,8 +1,110 @@
+
+let alpacaQueue = Promise.resolve();
+let nextAlpacaRequest = 0;
+let alpacaCooldownUntil = 0;
+
+export function alpacaRetryAt() {
+    return alpacaCooldownUntil;
+}
+
+export function traderNowFetch(input, init = {}) {
+
+    const address =
+        typeof input === 'string' || input instanceof URL
+            ? input : input.url;
+
+    const host = new URL(address, window.location.href).hostname;
+
+    const method = String(
+        init.method || input?.method || 'GET'
+    ).toUpperCase();
+
+    const isAlpaca =
+        host === 'alpaca.markets' ||
+        host.endsWith('.alpaca.markets');
+
+    if (!isAlpaca || method !== 'GET')
+        return fetch(input, init);
+
+    function limitedError() {
+        const error = new Error(
+            'Alpaca HTTP 429: limite temporal de solicitudes.'
+        );
+        error.status = 429;
+        return error;
+    }
+
+    if (Date.now() < alpacaCooldownUntil)
+        return Promise.reject(limitedError());
+
+    const task = alpacaQueue.then(async () => {
+
+        if (Date.now() < alpacaCooldownUntil)
+            throw limitedError();
+
+        const delay = nextAlpacaRequest - Date.now();
+
+        if (delay > 0)
+            await new Promise(resolve => setTimeout(resolve, delay));
+
+        nextAlpacaRequest = Date.now() + 800;
+
+        const response = await fetch(input, init);
+
+        if (response.status === 429) {
+
+            let retryAt = Date.now() + 65000;
+
+            const retryHeader =
+                response.headers.get('Retry-After');
+
+            if (retryHeader) {
+
+                const seconds = Number(retryHeader);
+
+                const target = Number.isFinite(seconds)
+                    ? Date.now() + seconds * 1000
+                    : Date.parse(retryHeader);
+
+                if (Number.isFinite(target))
+                    retryAt = Math.max(retryAt, target);
+            }
+
+            const reset = Number(
+                response.headers.get('X-RateLimit-Reset')
+            );
+
+            if (Number.isFinite(reset) && reset > 0)
+                retryAt = Math.max(retryAt, reset * 1000 + 2000);
+
+            alpacaCooldownUntil = retryAt;
+
+            if (response.body)
+                response.body.cancel().catch(() => {});
+
+            throw limitedError();
+        }
+
+        return response;
+    });
+
+    alpacaQueue = task.catch(() => {});
+
+    return task;
+}
+
 const STORAGE_KEY = 'tradernow_alpaca_credentials';
 const SCANNER_CONFIG_KEY = 'tradernow_scanner_config';
 
 export const DEFAULT_SCANNER_CONFIG = {
   // Filtros de Premarket
+  useMinVolume: true,
+  useMinRelVolume: true,
+  useEmaFast: true,
+  useEmaSlow: true,
+  useRsi: true,
+  useMomentum: true,
+  continuousScan: false,
   minChangePct: 3.0,
   minVolume: 300000,
   minRelVolume: 1.5,
@@ -57,6 +159,7 @@ const SP500_EXTRA = [
 ];
 
 let cachedOptionableSet = null;
+const companyNames = new Map();
 
 export function saveAlpacaCredentials(apiKey, apiSecret, environment = 'Paper') {
   const payload = {
@@ -87,6 +190,13 @@ export function parseTimeToMinutes(hhmm, fallbackMinutes) {
 
 export function saveScannerConfig(config) {
   const clean = {
+    useMinVolume: config.useMinVolume !== false,
+    useMinRelVolume: config.useMinRelVolume !== false,
+    useEmaFast: config.useEmaFast !== false,
+    useEmaSlow: config.useEmaSlow !== false,
+    useRsi: config.useRsi !== false,
+    useMomentum: config.useMomentum !== false,
+    continuousScan: config.continuousScan === true,
     minChangePct: Math.max(0, Number(config.minChangePct) ?? DEFAULT_SCANNER_CONFIG.minChangePct),
     minVolume: Math.max(0, Number(config.minVolume) ?? DEFAULT_SCANNER_CONFIG.minVolume),
     minRelVolume: Math.max(0, Number(config.minRelVolume) ?? DEFAULT_SCANNER_CONFIG.minRelVolume),
@@ -163,7 +273,7 @@ function getTradingBaseUrl(environment) {
 }
 
 export async function getAlpacaAccount({ apiKey, apiSecret, environment }) {
-  const res = await fetch(`${getTradingBaseUrl(environment)}/v2/account`, {
+  const res = await traderNowFetch(`${getTradingBaseUrl(environment)}/v2/account`, {
     headers: buildHeaders(apiKey, apiSecret),
   });
   if (!res.ok) {
@@ -176,7 +286,7 @@ export async function getOptionableSymbolsSet({ apiKey, apiSecret, environment }
   if (cachedOptionableSet) return cachedOptionableSet;
 
   try {
-    const res = await fetch(
+    const res = await traderNowFetch(
       `${getTradingBaseUrl(environment)}/v2/assets?status=active&asset_class=us_equity`,
       { headers: buildHeaders(apiKey, apiSecret) }
     );
@@ -185,6 +295,15 @@ export async function getOptionableSymbolsSet({ apiKey, apiSecret, environment }
     const assets = await res.json();
     const set = new Set();
     for (const a of assets) {
+
+      if (a.symbol && typeof a.name === 'string' && a.name.trim()) {
+        companyNames.set(
+          a.symbol.toUpperCase(),
+          a.name.trim()
+            .replace(/[\s,]+(?:(?:Class|Series)\s+[A-Z0-9-]+\s+)?(?:Common Stock|Common Shares|Ordinary Shares|Ordinary Stock|Capital Stock|American Depositary Shares|American Depositary Receipts)(?:\s*,?\s*(?:Class|Series)\s+[A-Z0-9-]+)?\s*$/i, '')
+            .trim()
+        );
+      }
       if (a.tradable && Array.isArray(a.attributes) && a.attributes.includes('options_enabled')) {
         set.add(a.symbol);
       }
@@ -224,7 +343,7 @@ export async function getAlpacaSnapshots({ apiKey, apiSecret }, symbols, feed = 
     chunks.map(async (chunk) => {
       const joined = encodeURIComponent(chunk.join(','));
       const url = `https://data.alpaca.markets/v2/stocks/snapshots?symbols=${joined}&feed=${feed}`;
-      const res = await fetch(url, { headers: buildHeaders(apiKey, apiSecret) });
+      const res = await traderNowFetch(url, { headers: buildHeaders(apiKey, apiSecret) });
       if (!res.ok) {
         throw new Error(`Error Market Data (${res.status})`);
       }
@@ -269,12 +388,17 @@ export async function getAlpacaSnapshots({ apiKey, apiSecret }, symbols, feed = 
   return result;
 }
 
-export async function getAlpacaIntradayBars({ apiKey, apiSecret }, symbols, feed = 'iex') {
+export async function getAlpacaIntradayBars({ apiKey, apiSecret }, symbols, feed = 'iex', timeframe = '5Min', range = null) {
   const cleanSymbols = [...new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))];
   if (cleanSymbols.length === 0) return {};
 
   // 5 días hacia atrás garantiza suficientes velas de 5m incluso a las 09:15 ET para EMA 50 y RSI 14
-  const startDate = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+  const startDate = range?.start ||
+      new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+
+  const endQuery = range?.end
+      ? '&end=' + encodeURIComponent(range.end)
+      : '';
 
   const chunks = [];
   for (let i = 0; i < cleanSymbols.length; i += 15) {
@@ -284,9 +408,12 @@ export async function getAlpacaIntradayBars({ apiKey, apiSecret }, symbols, feed
   const responses = await Promise.all(
     chunks.map(async (chunk) => {
       const joined = encodeURIComponent(chunk.join(','));
-      const url = `https://data.alpaca.markets/v2/stocks/bars?symbols=${joined}&timeframe=5Min&start=${encodeURIComponent(startDate)}&limit=10000&feed=${feed}`;
-      const res = await fetch(url, { headers: buildHeaders(apiKey, apiSecret) });
-      if (!res.ok) return { bars: {} };
+      const url = `https://data.alpaca.markets/v2/stocks/bars?symbols=${joined}&timeframe=${encodeURIComponent(timeframe)}&start=${encodeURIComponent(startDate)}&limit=10000&feed=${feed}${endQuery}`;
+      const res = await traderNowFetch(url, { headers: buildHeaders(apiKey, apiSecret) });
+      if (!res.ok) {
+        if (range) throw new Error('Alpaca HTTP ' + res.status);
+        return { bars: {} };
+      }
       return res.json();
     })
   );
@@ -384,7 +511,7 @@ export function evaluateSignalCriteria(snap, bars, config, isOptionable = true) 
   const momentumPct = baseMomPrice > 0 ? ((price - baseMomPrice) / baseMomPrice) * 100 : 0;
 
   // Evaluación de los 5 criterios técnicos (sin Spread; opcionables ya filtradas)
-  const c2Vwap = !cfg.useVwap || (isUp ? price >= vwap : price <= vwap);
+  const c2Vwap = (isUp ? price >= vwap : price <= vwap);
   const c3EmaFast = isUp ? price >= emaFast : price <= emaFast;
   const c4EmaSlow = isUp ? (emaFast >= emaSlow || price >= emaSlow) : (emaFast <= emaSlow || price <= emaSlow);
   const c5Rsi = isUp
@@ -392,7 +519,7 @@ export function evaluateSignalCriteria(snap, bars, config, isOptionable = true) 
     : rsi >= cfg.rsiBearMin && rsi <= cfg.rsiBearMax;
   const c6Momentum = isUp ? momentumPct > 0 : momentumPct < 0;
 
-  const criteriaList = [
+  let criteriaList = [
     {
       id: 'vwap',
       label: 'VWAP',
@@ -430,15 +557,28 @@ export function evaluateSignalCriteria(snap, bars, config, isOptionable = true) 
     },
   ];
 
+
+  const enabled = {
+    vwap: cfg.useVwap,
+    emaFast: cfg.useEmaFast,
+    emaSlow: cfg.useEmaSlow,
+    rsi: cfg.useRsi,
+    momentum: cfg.useMomentum
+  };
+
+  criteriaList = criteriaList.map(c => ({
+    ...c,
+    enabled: true
+  }));
   const passedCount = criteriaList.filter((c) => c.passed).length;
-  const meetsGrowthThreshold = Math.abs(snap.changePercent) > cfg.minChangePct;
+  const meetsGrowthThreshold = Math.abs(snap.changePercent) >= cfg.minChangePct;
 
   // Regla definitiva del Semáforo:
   // Verde ('ok'): cumple TODOS los criterios (6/6) y crecimiento > umbral (3%)
   // Amarillo ('warn'): cumple algunos criterios (4 o 5, o 6 sin superar el % de crecimiento)
   // Rojo ('fail'): cumple 3 o menos criterios
   let badgeStatus = 'fail';
-  if (passedCount === criteriaList.length && meetsGrowthThreshold) {
+  if (passedCount === 5) {
     badgeStatus = 'ok';
   } else if (passedCount >= 3) {
     badgeStatus = 'warn';
@@ -451,16 +591,53 @@ export function evaluateSignalCriteria(snap, bars, config, isOptionable = true) 
   const atrPct = price > 0 ? (atr / price) * 100 : 0;
   const et = getEasternTimeInfo();
   const freezeMin = parseTimeToMinutes(cfg.freezeTime, 9 * 60 + 30);
-  const isMarketOpenWindow = et.totalMinutes >= freezeMin || cfg.volatilityTestAlwaysOn;
+  const lastBar = bars?.at(-1);
+
+  const barTime = lastBar ? new Date(lastBar.t) : null;
+
+  const age = barTime
+    ? Date.now() - barTime.getTime()
+    : Infinity;
+
+  const barEt = barTime && Number.isFinite(barTime.getTime())
+    ? getEasternTimeInfo(barTime)
+    : null;
+
+  const weekday = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    weekday: 'short'
+  }).format(new Date());
+
+  const regularSession =
+    weekday !== 'Sat' && weekday !== 'Sun' &&
+    et.totalMinutes >= 570 && et.totalMinutes < 960;
+
+  const recentBar =
+    age >= 0 && age <= 600000 &&
+    barEt !== null &&
+    (cfg.volatilityTestAlwaysOn ||
+      (barEt.totalMinutes >= 570 &&
+       barEt.totalMinutes < 960));
+
+  const isMarketOpenWindow =
+    recentBar &&
+    (regularSession || cfg.volatilityTestAlwaysOn);
+
+  const barOpen = Number(lastBar?.o || 0);
+  const barClose = Number(lastBar?.c || 0);
+
+  const lastBarMovePct = barOpen > 0
+    ? (barClose / barOpen - 1) * 100
+    : 0;
 
   let volatilityAlert = 'none';
   if (
     cfg.volatilityEnabled &&
     isMarketOpenWindow &&
     atrPct >= cfg.volatilityAtrMinPct &&
-    Math.abs(momentumPct) >= cfg.volatilitySurgePct
+    Math.abs(lastBarMovePct) >= cfg.volatilitySurgePct
   ) {
-    volatilityAlert = momentumPct >= 0 ? 'up' : 'down';
+    volatilityAlert = lastBarMovePct >= 0 ? 'up' : 'down';
   }
 
   return {
@@ -483,7 +660,8 @@ export function evaluateSignalCriteria(snap, bars, config, isOptionable = true) 
 export async function scanPremarketSignals(creds, universe, config) {
   const cfg = { ...DEFAULT_SCANNER_CONFIG, ...config };
   const universeSymbols = getUniverseSymbols(universe);
-  const optionableSet = await getOptionableSymbolsSet(creds);
+  const assetCatalog = await getOptionableSymbolsSet(creds);
+  const optionableSet = cfg.onlyOptionable ? assetCatalog : null;
 
   // Regla excluyente: si la acción no es opcionable, se omite del escáner
   const candidates =
@@ -498,8 +676,8 @@ export async function scanPremarketSignals(creds, universe, config) {
       (s) =>
         s.currentPrice > 0 &&
         Math.abs(s.changePercent) >= cfg.minChangePct &&
-        s.volume >= cfg.minVolume &&
-        s.relVolume > cfg.minRelVolume
+        (!cfg.useMinVolume || s.volume >= cfg.minVolume) &&
+        (!cfg.useMinRelVolume || s.relVolume > cfg.minRelVolume)
     )
     .sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent));
 
@@ -514,7 +692,10 @@ export async function scanPremarketSignals(creds, universe, config) {
     const isOpt = optionableSet ? optionableSet.has(snap.symbol) : true;
     const evaluation = evaluateSignalCriteria(snap, barsBySymbol[snap.symbol] || [], cfg, isOpt);
     return {
-      snapshot: snap,
+      snapshot: {
+        ...snap,
+        companyName: companyNames.get(snap.symbol.toUpperCase()) || ''
+      },
       evaluation,
     };
   });
@@ -542,7 +723,13 @@ export async function refreshFrozenVolatilitySignals(creds, symbols, config) {
       if (!snap) return null;
       const isOpt = optionableSet ? optionableSet.has(sym) : true;
       const evaluation = evaluateSignalCriteria(snap, barsBySymbol[sym] || [], cfg, isOpt);
-      return { snapshot: snap, evaluation };
+      return {
+        snapshot: {
+          ...snap,
+          companyName: companyNames.get(snap.symbol.toUpperCase()) || ''
+        },
+        evaluation
+      };
     })
     .filter(Boolean);
 }
@@ -555,7 +742,7 @@ export async function getSingleSymbolIntradayBars({ apiKey, apiSecret }, symbol,
   const startDate = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
   const url = `https://data.alpaca.markets/v2/stocks/bars?symbols=${encodeURIComponent(cleanSymbol)}&timeframe=5Min&start=${encodeURIComponent(startDate)}&limit=1000&feed=${feed}`;
 
-  const res = await fetch(url, { headers: buildHeaders(apiKey, apiSecret) });
+  const res = await traderNowFetch(url, { headers: buildHeaders(apiKey, apiSecret) });
   if (!res.ok) return [];
 
   const data = await res.json();
@@ -639,7 +826,7 @@ async function fetchAlpacaSingleTickerNews(creds, ticker) {
   const startIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
   const url = `https://data.alpaca.markets/v1beta1/news?symbols=${encodeURIComponent(ticker)}&start=${encodeURIComponent(startIso)}&limit=15&sort=desc`;
 
-  const res = await fetch(url, { headers: buildHeaders(creds.apiKey, creds.apiSecret) });
+  const res = await traderNowFetch(url, { headers: buildHeaders(creds.apiKey, creds.apiSecret) });
   if (!res.ok) return [];
 
   const data = await res.json();
@@ -672,7 +859,7 @@ async function fetchYahooRssTickerNews(ticker) {
   const rssUrl = `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(ticker)}&region=US&lang=en-US`;
   const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
 
-  const res = await fetch(apiUrl);
+  const res = await traderNowFetch(apiUrl);
   if (!res.ok) return [];
 
   const data = await res.json();
@@ -707,7 +894,7 @@ async function fetchFinnhubTickerNews(finnhubApiKey, ticker) {
   const fromStr = from.toISOString().slice(0, 10);
 
   const url = `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(ticker)}&from=${fromStr}&to=${toStr}&token=${encodeURIComponent(key)}`;
-  const res = await fetch(url);
+  const res = await traderNowFetch(url);
   if (!res.ok) return [];
 
   const items = await res.json();
@@ -785,7 +972,7 @@ export async function validateFinnhubApiKey(apiKey) {
   if (!key) return { ok: false, message: 'Sin clave' };
   try {
     const url = `https://finnhub.io/api/v1/quote?symbol=AAPL&token=${encodeURIComponent(key)}`;
-    const res = await fetch(url);
+    const res = await traderNowFetch(url);
     if (!res.ok) {
       return { ok: false, message: `Error Finnhub (${res.status})` };
     }
@@ -890,7 +1077,7 @@ async function fetchWeeklyEconomicEvents(finnhubApiKey) {
 
   // 1. Feed semanal económico público (USD)
   try {
-    const res = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');
+    const res = await traderNowFetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -924,7 +1111,7 @@ async function fetchWeeklyEconomicEvents(finnhubApiKey) {
       const from = new Date(now.getTime() - 2 * 86400000).toISOString().slice(0, 10);
       const to = new Date(now.getTime() + 5 * 86400000).toISOString().slice(0, 10);
       const url = `https://finnhub.io/api/v1/calendar/economic?from=${from}&to=${to}&token=${encodeURIComponent(finnhubApiKey.trim())}`;
-      const res = await fetch(url);
+      const res = await traderNowFetch(url);
       if (res.ok) {
         const json = await res.json();
         const arr = Array.isArray(json?.economicCalendar) ? json.economicCalendar : [];
@@ -962,7 +1149,7 @@ async function fetchLiveInstitutionalNotes({ alpacaCreds, finnhubApiKey }) {
     (async () => {
       const rssUrl = 'https://feeds.finance.yahoo.com/rss/2.0/headline?s=SPY,QQQ,NVDA,AAPL,MSFT,AMZN,META,TSLA&region=US&lang=en-US';
       const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
-      const res = await fetch(apiUrl);
+      const res = await traderNowFetch(apiUrl);
       if (!res.ok) return [];
       const data = await res.json();
       const items = Array.isArray(data?.items) ? data.items : [];
@@ -983,7 +1170,7 @@ async function fetchLiveInstitutionalNotes({ alpacaCreds, finnhubApiKey }) {
       (async () => {
         const startIso = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
         const url = `https://data.alpaca.markets/v1beta1/news?start=${encodeURIComponent(startIso)}&limit=50&sort=desc`;
-        const res = await fetch(url, { headers: buildHeaders(alpacaCreds.apiKey, alpacaCreds.apiSecret) });
+        const res = await traderNowFetch(url, { headers: buildHeaders(alpacaCreds.apiKey, alpacaCreds.apiSecret) });
         if (!res.ok) return [];
         const data = await res.json();
         const arr = Array.isArray(data?.news) ? data.news : [];
@@ -1003,7 +1190,7 @@ async function fetchLiveInstitutionalNotes({ alpacaCreds, finnhubApiKey }) {
     tasks.push(
       (async () => {
         const url = `https://finnhub.io/api/v1/news?category=general&token=${encodeURIComponent(finnhubApiKey.trim())}`;
-        const res = await fetch(url);
+        const res = await traderNowFetch(url);
         if (!res.ok) return [];
         const arr = await res.json();
         if (!Array.isArray(arr)) return [];

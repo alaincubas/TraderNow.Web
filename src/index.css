@@ -1,1 +1,45 @@
 @import "tailwindcss";
+
+/* TraderNow V1.9 - Monitor de volatilidad */
+
+@keyframes tnVolatilityGreen {
+    0%, 100% {
+        box-shadow: 0 0 0 1px #16A34A;
+        border-color: #16A34A;
+    }
+    50% {
+        box-shadow: 0 0 0 4px rgba(22,163,74,.45);
+        border-color: #22C55E;
+    }
+}
+
+@keyframes tnVolatilityRed {
+    0%, 100% {
+        box-shadow: 0 0 0 1px #DC2626;
+        border-color: #DC2626;
+    }
+    50% {
+        box-shadow: 0 0 0 4px rgba(220,38,38,.45);
+        border-color: #EF4444;
+    }
+}
+
+.tn-blink-green {
+    animation: tnVolatilityGreen 1.1s infinite ease-in-out !important;
+}
+
+.tn-blink-red {
+    animation: tnVolatilityRed 1.1s infinite ease-in-out !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tn-blink-green {
+        animation: none !important;
+        outline: 3px solid #16A34A;
+    }
+    .tn-blink-red {
+        animation: none !important;
+        outline: 3px solid #DC2626;
+    }
+}
+

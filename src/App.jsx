@@ -35,6 +35,8 @@ import {
   Zap
 } from 'lucide-react';
 import {
+  traderNowFetch,
+  alpacaRetryAt,
   evaluateSignalCriteria,
   getAlpacaAccount,
   getLiveMarketContext,
@@ -61,10 +63,10 @@ import {
 // ============================================================================
 
 const MARKET_ETFS = [
-  { ticker: 'DIA', name: 'Dow Jones', premarketPct: 0.18, regularPct: 0.31 },
-  { ticker: 'QQQ', name: 'Nasdaq-100', premarketPct: 0.61, regularPct: 0.84 },
-  { ticker: 'SPY', name: 'S&P 500', premarketPct: 0.38, regularPct: 0.52 },
-  { ticker: 'IWM', name: 'Russell 2000', premarketPct: -0.12, regularPct: -0.27 }
+  { ticker: 'DIA', name: 'Dow Jones', premarketPct: null, regularPct: null },
+  { ticker: 'QQQ', name: 'Nasdaq-100', premarketPct: null, regularPct: null },
+  { ticker: 'SPY', name: 'S&P 500', premarketPct: null, regularPct: null },
+  { ticker: 'IWM', name: 'Russell 2000', premarketPct: null, regularPct: null }
 ];
 
 const MARKET_SENTIMENT = {
@@ -391,7 +393,7 @@ function PremarketChart({ signal, candlesOverride, isDark }) {
 
   const plotW = W - padL - padR;
   const slotW = plotW / Math.max(candles.length, 1);
-  const barW = Math.max(3.5, slotW * 0.58);
+  const barW = Math.min(12, Math.max(0.7, slotW * 0.65));
 
   const maxVol = useMemo(() => Math.max(...candles.map((c) => c.volume), 1), [candles]);
 
@@ -659,7 +661,7 @@ function LiveMarketSentiment({
         // LISTA ACTUALIZADA DE COMPONENTES
 
         if (!symbols) {
-          const res = await fetch(
+          const res = await traderNowFetch(
             'https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv',
             { signal: controller.signal }
           );
@@ -708,7 +710,7 @@ function LiveMarketSentiment({
               url.searchParams.set('symbols', batch.join(','));
               url.searchParams.set('feed', feed);
 
-              const res = await fetch(url, {
+              const res = await traderNowFetch(url, {
                 signal: controller.signal,
                 headers: {
                   'APCA-API-KEY-ID': creds.apiKey,
@@ -840,7 +842,7 @@ function LiveMarketSentiment({
         for (const url of sources) {
           try {
 
-            const res = await fetch(url, {
+            const res = await traderNowFetch(url, {
               signal: controller.signal
             });
 
@@ -1378,7 +1380,7 @@ async function getFilteredInstitutionalNews(creds, finnhubKey) {
 
   async function request(url, headers = {}) {
 
-    const res = await fetch(url, {
+    const res = await traderNowFetch(url, {
       headers,
       signal: AbortSignal.timeout(15000)
     });
@@ -1484,7 +1486,7 @@ async function getFilteredInstitutionalNews(creds, finnhubKey) {
       lang: 'en-US'
     });
 
-    const res = await fetch(
+    const res = await traderNowFetch(
       `/api/tradernow/yahoo-news?${query}`,
       {
         signal: AbortSignal.timeout(15000),
@@ -1752,9 +1754,12 @@ export default function App() {
   const [universe, setUniverse] = useState('S&P 500 + Nasdaq-100');
   const [dataSourceLabel, setDataSourceLabel] = useState('Alpaca desconectada');
   const [marketEtfs, setMarketEtfs] = useState(MARKET_ETFS);
-  const [signals, setSignals] = useState(SIGNALS_DATA);
+  const [signals, setSignals] = useState([]);
   const [isAlpacaConnected, setIsAlpacaConnected] = useState(false);
   const [isSyncingAlpaca, setIsSyncingAlpaca] = useState(false);
+  const scannerLock = React.useRef(false);
+  const recoveryAt = React.useRef(0);
+  const nextFrozenRefresh = React.useRef(0);
   const [alpacaApiKey, setAlpacaApiKey] = useState('');
   const [alpacaApiSecret, setAlpacaApiSecret] = useState('');
   const [showAlpacaKey, setShowAlpacaKey] = useState(false);
@@ -1762,6 +1767,13 @@ export default function App() {
   const [alpacaEnv, setAlpacaEnv] = useState('Paper');
 
   const initialScannerCfg = loadScannerConfig();
+  const [useMinVolume, setUseMinVolume] = useState(initialScannerCfg.useMinVolume !== false);
+  const [useMinRelVolume, setUseMinRelVolume] = useState(initialScannerCfg.useMinRelVolume !== false);
+  const [useEmaFast, setUseEmaFast] = useState(initialScannerCfg.useEmaFast !== false);
+  const [useEmaSlow, setUseEmaSlow] = useState(initialScannerCfg.useEmaSlow !== false);
+  const [useRsi, setUseRsi] = useState(initialScannerCfg.useRsi !== false);
+  const [useMomentum, setUseMomentum] = useState(initialScannerCfg.useMomentum !== false);
+  const [continuousScan, setContinuousScan] = useState(initialScannerCfg.continuousScan === true);
   const [minChangePct, setMinChangePct] = useState(String(initialScannerCfg.minChangePct));
   const [minVolume, setMinVolume] = useState(String(initialScannerCfg.minVolume));
   const [minRelVolume, setMinRelVolume] = useState(String(initialScannerCfg.minRelVolume));
@@ -1794,6 +1806,7 @@ export default function App() {
   const [lastScanSlot, setLastScanSlot] = useState('');
 
   const buildCurrentConfig = () => ({
+    useMinVolume, useMinRelVolume, useEmaFast, useEmaSlow, useRsi, useMomentum, continuousScan,
     minChangePct: Number(minChangePct) || 0,
     minVolume: Number(minVolume) || 0,
     minRelVolume: Number(minRelVolume) || 0,
@@ -1822,6 +1835,7 @@ export default function App() {
   useEffect(() => {
     saveScannerConfig(buildCurrentConfig());
   }, [
+    useMinVolume, useMinRelVolume, useEmaFast, useEmaSlow, useRsi, useMomentum, continuousScan,
     minChangePct, minVolume, minRelVolume, onlyOptionable,
     scanStartTime, fastIntervalStart, freezeTime, initialIntervalMin, finalIntervalMin,
     dataFeed, useVwap, emaFastPeriod, emaSlowPeriod, rsiPeriod,
@@ -1861,6 +1875,7 @@ export default function App() {
     return {
       ...template,
       ticker: snap.symbol,
+      companyName: snap.companyName || '',
       badgeStatus,
       arrowColor,
       direction: isUp ? 'up' : 'down',
@@ -1873,17 +1888,171 @@ export default function App() {
       premarketHigh: snap.dailyHigh > 0 ? snap.dailyHigh : snap.currentPrice,
       vwap: snap.vwap > 0 ? snap.vwap : snap.currentPrice,
       defaultType: isUp ? 'Call' : 'Put',
-      details: mappedDetails.length > 0 ? mappedDetails : template.details,
+      details: mappedDetails,
       evaluatedCriteria: evaluation?.criteriaList || [],
       passedCount: evaluation?.passedCount ?? 0,
       totalCount: evaluation?.totalCount ?? 5,
       volatilityAlert: evaluation?.volatilityAlert || 'none',
+
+      volatilityBlink:
+        evaluation?.volatilityAlert === 'up'
+          ? 'green'
+          : evaluation?.volatilityAlert === 'down'
+            ? 'red'
+            : 'none',
       atrPct: evaluation?.indicators?.atrPct ?? 0,
     };
   };
 
+  const loadEtfSessionChanges = async (creds, symbols, feed) => {
+
+    const now = new Date();
+
+    const dateFmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+
+    const timeFmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/New_York',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    });
+
+    function dateKey(date) {
+      const p = Object.fromEntries(
+        dateFmt.formatToParts(date).map(x => [x.type,x.value])
+      );
+      return p.year + '-' + p.month + '-' + p.day;
+    }
+
+    function minuteOfDay(date) {
+      const p = timeFmt.format(date).split(':').map(Number);
+      return p[0] * 60 + p[1];
+    }
+
+    const today = dateKey(now);
+    const noon = new Date(today + 'T12:00:00Z');
+    const offset = 720 - minuteOfDay(noon);
+
+    const at = (hhmm) =>
+      Date.parse(today + 'T' + hhmm + ':00Z') +
+      offset * 60000;
+
+    const midnight = at('00:00');
+    const pmStart = at('09:00');
+    const pmEnd = at('09:30');
+    const regularEnd = at('16:00');
+
+    const nowMs = now.getTime();
+
+    async function query(timeframe, start, end, selectedFeed) {
+      if (end <= start) return {};
+
+      try {
+        return await getAlpacaIntradayBars(
+          creds,
+          symbols,
+          selectedFeed,
+          timeframe,
+          {
+            start: new Date(start).toISOString(),
+            end: new Date(end).toISOString()
+          }
+        );
+      } catch {
+        return {};
+      }
+    }
+
+    const priorStart = midnight - 10 * 86400000;
+    const priorEnd = Math.min(midnight - 1000, nowMs - 16 * 60000);
+
+    const [dailySip, dailyFallback, premarket, regular] =
+      await Promise.all([
+
+        query('1Day', priorStart, priorEnd, 'sip'),
+
+        query('1Day', priorStart, priorEnd, feed),
+
+        query(
+          '1Min',
+          pmStart,
+          Math.min(nowMs, pmEnd - 1000),
+          nowMs >= pmEnd + 16 * 60000 ? 'sip' : feed
+        ),
+
+        query(
+          '1Min',
+          pmEnd,
+          Math.min(nowMs, regularEnd - 1000),
+          feed
+        )
+      ]);
+
+    const preFallback =
+      nowMs >= pmEnd + 16 * 60000
+        ? await query(
+            '1Min', pmStart, pmEnd - 1000, feed
+          )
+        : {};
+
+    const result = {};
+
+    function lastClose(bars, predicate) {
+      const valid = (bars || [])
+        .filter(b => Number(b.c) > 0 && predicate(new Date(b.t)))
+        .sort((a,b) => new Date(a.t) - new Date(b.t));
+
+      return valid.length
+        ? Number(valid.at(-1).c)
+        : null;
+    }
+
+    const pct = (price, reference) =>
+      price !== null && reference > 0
+        ? Number(((price / reference - 1) * 100).toFixed(2))
+        : null;
+
+    for (const ticker of symbols) {
+
+      const previousClose =
+        lastClose(dailySip[ticker], d => dateKey(d) < today) ??
+        lastClose(dailyFallback[ticker], d => dateKey(d) < today);
+
+      const inPremarket = d =>
+        dateKey(d) === today &&
+        minuteOfDay(d) >= 540 &&
+        minuteOfDay(d) < 570;
+
+      const inRegular = d =>
+        dateKey(d) === today &&
+        minuteOfDay(d) >= 570 &&
+        minuteOfDay(d) < 960;
+
+      const prePrice =
+        lastClose(premarket[ticker], inPremarket) ??
+        lastClose(preFallback[ticker], inPremarket);
+
+      const regularPrice =
+        lastClose(regular[ticker], inRegular);
+
+      result[ticker] = {
+        premarketPct: pct(prePrice, previousClose),
+        regularPct: pct(regularPrice, previousClose)
+      };
+    }
+
+    return result;
+  };
+
   const syncWithAlpaca = async (creds, overrideConfig = null, freezeAt0929 = false) => {
     if (!creds?.apiKey || !creds?.apiSecret) return;
+    if (scannerLock.current) return;
+    scannerLock.current = true;
     const cfg = overrideConfig || buildCurrentConfig();
 
     try {
@@ -1892,19 +2061,15 @@ export default function App() {
       const account = await getAlpacaAccount(creds);
 
       const etfSymbols = MARKET_ETFS.map((e) => e.ticker);
-      const etfSnaps = await getAlpacaSnapshots(creds, etfSymbols, cfg.feed);
-
-      setMarketEtfs((prev) =>
-        prev.map((etf) => {
-          const snap = etfSnaps[etf.ticker];
-          if (!snap) return etf;
-          return {
-            ...etf,
-            premarketPct: snap.changePercent,
-            regularPct: snap.changePercent,
-          };
-        })
+      const etfChanges = await loadEtfSessionChanges(
+        creds, etfSymbols, cfg.feed
       );
+
+      setMarketEtfs(prev => prev.map(etf => ({
+        ...etf,
+        premarketPct: etfChanges[etf.ticker]?.premarketPct ?? null,
+        regularPct: etfChanges[etf.ticker]?.regularPct ?? null
+      })));
 
       const { evaluatedSignals, scannedCount } = await scanPremarketSignals(creds, universe, cfg);
 
@@ -1914,42 +2079,68 @@ export default function App() {
         setSelectedTicker((cur) =>
           dynamicSignals.some((s) => s.ticker === cur) ? cur : dynamicSignals[0].ticker
         );
-        if (freezeAt0929) {
+        if (!cfg.continuousScan && (freezeAt0929 || getEasternTimeInfo().totalMinutes >= parseTimeToMinutes(cfg.freezeTime, 570))) {
           setFrozenTickers(dynamicSignals.map((s) => s.ticker));
         }
       } else {
-        const fallbackTickers = SIGNALS_DATA.map((s) => s.ticker);
-        const [fallbackSnaps, fallbackBars] = await Promise.all([
-          getAlpacaSnapshots(creds, fallbackTickers, cfg.feed),
-          getAlpacaIntradayBars(creds, fallbackTickers, cfg.feed),
-        ]);
-        setSignals((prev) =>
-          prev.map((sig) => {
-            const snap = fallbackSnaps[sig.ticker];
-            if (!snap) return sig;
-            const evaluation = evaluateSignalCriteria(snap, fallbackBars[sig.ticker] || [], cfg, true);
-            return buildSignalCard({ snapshot: snap, evaluation });
-          })
-        );
+        setSignals([]);
+        setSelectedTicker('');
+        setFrozenTickers([]);
       }
 
-      if (freezeAt0929) {
-        setIsScannerFrozen(true);
-      }
+      setIsScannerFrozen(!cfg.continuousScan && (freezeAt0929 || getEasternTimeInfo().totalMinutes >= parseTimeToMinutes(cfg.freezeTime, 570)));
 
       const etNow = getEasternTimeInfo();
-      const suffix = freezeAt0929
+      const suffix = !cfg.continuousScan && freezeAt0929
         ? ` · Congelado ${freezeTime} ET`
         : evaluatedSignals.length > 0
-          ? ` · ${evaluatedSignals.length} señales (${scannedCount} opcionables)`
+          ? ` · ${evaluatedSignals.length} señales (${scannedCount} candidatas)`
           : ` · 0 cumplen filtro (${etNow.label})`;
+
+      if (alpacaRetryAt() > Date.now()) {
+        throw new Error('Alpaca HTTP 429');
+      }
+
+      recoveryAt.current = 0;
 
       setIsAlpacaConnected(true);
       setDataSourceLabel(`Alpaca (${account.status})${suffix}`);
     } catch (err) {
       setIsAlpacaConnected(false);
-      setDataSourceLabel(`Desconectado · ${err.message}`);
+
+      setMarketEtfs(prev => prev.map(etf => ({
+        ...etf,
+        premarketPct: null,
+        regularPct: null
+      })));
+
+      setSignals([]);
+      setSelectedTicker('');
+      setFrozenTickers([]);
+      setIsScannerFrozen(false);
+      setActiveNews([]);
+      setLastScanSlot('');
+      if (err.status === 429 ||
+          alpacaRetryAt() > Date.now() ||
+          String(err.message).includes('429')) {
+
+        recoveryAt.current = Math.max(
+          Date.now() + 65000,
+          alpacaRetryAt()
+        );
+
+        setDataSourceLabel(
+          'Alpaca limitada (429) · Reconexion automatica'
+        );
+
+      } else {
+
+        setDataSourceLabel(
+          'Desconectado · ' + err.message
+        );
+      }
     } finally {
+      scannerLock.current = false;
       setIsSyncingAlpaca(false);
     }
   };
@@ -1983,14 +2174,94 @@ export default function App() {
       const initStep = Math.max(1, Number(initialIntervalMin) || 3);
       const finalStep = Math.max(1, Number(finalIntervalMin) || 1);
 
+
+      if (scannerLock.current) return;
+
+      if (recoveryAt.current > 0) {
+
+        if (Date.now() < recoveryAt.current)
+          return;
+
+        recoveryAt.current = 0;
+
+        await syncWithAlpaca(creds);
+
+        return;
+      }
+
+      if (continuousScan && et.totalMinutes >= freezeMin) {
+
+        if (et.totalMinutes >= 960) return;
+
+        const slot = `${et.hour}:${et.minute}`;
+
+        if (slot !== lastScanSlot &&
+            (et.totalMinutes - freezeMin) % finalStep === 0) {
+
+          setLastScanSlot(slot);
+          await syncWithAlpaca(creds);
+        }
+
+        return;
+      }
+
       if (et.totalMinutes >= freezeMin) {
+
+        if (!isAlpacaConnected) return;
         if (!isScannerFrozen) setIsScannerFrozen(true);
         const tickersToWatch = frozenTickers.length > 0 ? frozenTickers : signals.map((s) => s.ticker);
         if (tickersToWatch.length > 0) {
+          if (et.totalMinutes >= 960 ||
+              Date.now() < nextFrozenRefresh.current)
+            return;
+
+          nextFrozenRefresh.current = Date.now() + 60000;
+
+          scannerLock.current = true;
+
+          try {
+
           const updated = await refreshFrozenVolatilitySignals(creds, tickersToWatch, buildCurrentConfig());
           if (updated.length > 0) {
             const byTicker = Object.fromEntries(updated.map((u) => [u.snapshot.symbol, buildSignalCard(u)]));
             setSignals((prev) => prev.map((s) => byTicker[s.ticker] || s));
+          }
+
+            if (alpacaRetryAt() > Date.now())
+              throw new Error('Alpaca HTTP 429');
+
+          } catch (err) {
+
+            if (err.status === 429 ||
+                alpacaRetryAt() > Date.now() ||
+                String(err.message).includes('429')) {
+
+              recoveryAt.current = Math.max(
+                Date.now() + 65000,
+                alpacaRetryAt()
+              );
+
+              setIsAlpacaConnected(false);
+              setSignals([]);
+              setSelectedTicker('');
+              setActiveNews([]);
+              setFrozenTickers([]);
+              setIsScannerFrozen(false);
+
+              setMarketEtfs(prev => prev.map(etf => ({
+                ...etf,
+                premarketPct: null,
+                regularPct: null
+              })));
+
+              setDataSourceLabel(
+                'Alpaca limitada (429) · Reconexion automatica'
+              );
+            }
+
+          } finally {
+
+            scannerLock.current = false;
           }
         }
         return;
@@ -2010,13 +2281,14 @@ export default function App() {
 
       if (shouldRun) {
         setLastScanSlot(slotKey);
-        syncWithAlpaca(creds, null, et.totalMinutes === freezeMin - 1);
+        syncWithAlpaca(creds, null, !continuousScan && et.totalMinutes === freezeMin - 1);
       }
     }, 15000);
 
     return () => clearInterval(timer);
   }, [
-    isScannerFrozen, frozenTickers, lastScanSlot, universe,
+    isScannerFrozen, frozenTickers, lastScanSlot, universe, signals, isAlpacaConnected,
+    useMinVolume, useMinRelVolume, useEmaFast, useEmaSlow, useRsi, useMomentum, continuousScan,
     minChangePct, minVolume, minRelVolume, onlyOptionable,
     scanStartTime, fastIntervalStart, freezeTime, initialIntervalMin, finalIntervalMin,
     dataFeed, useVwap, emaFastPeriod, emaSlowPeriod, rsiPeriod,
@@ -2061,7 +2333,7 @@ export default function App() {
     return `${h}:${m}:${s} ET`;
   }, [clockSec]);
 
-  const [selectedTicker, setSelectedTicker] = useState('NVDA');
+  const [selectedTicker, setSelectedTicker] = useState('');
 
 
   const selectedSignal = useMemo(
@@ -2242,7 +2514,7 @@ export default function App() {
 
     async function request(url, headers) {
 
-      const res = await fetch(url, {
+      const res = await traderNowFetch(url, {
         headers,
         signal: AbortSignal.timeout(12000)
       });
@@ -2355,7 +2627,7 @@ export default function App() {
         lang: 'en-US'
       });
 
-      const response = await fetch(
+      const response = await traderNowFetch(
         `/api/tradernow/yahoo-news?${query}`,
         {
           signal: AbortSignal.timeout(15000),
@@ -2749,76 +3021,219 @@ export default function App() {
     newsSources
   ]);
 
-  const [realChartCandles, setRealChartCandles] = useState([]);
+
+  const [chartSession, setChartSession] = useState('premarket');
+
+  const [chartResult, setChartResult] = useState({
+    key: '', candles: [], status: 'loading'
+  });
+
+  const chartKey = [selectedTicker, dataFeed, chartSession].join('|');
 
   useEffect(() => {
     let cancelled = false;
-    async function loadRealCandles() {
+    let busy = false;
+
+    setChartResult({
+      key: chartKey,
+      candles: [],
+      status: 'loading'
+    });
+
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    });
+
+    function easternParts(date) {
+      const parts = Object.fromEntries(
+        formatter.formatToParts(date).map(p => [p.type,p.value])
+      );
+
+      return {
+        day: parts.year + '-' + parts.month + '-' + parts.day,
+        minutes: Number(parts.hour) * 60 + Number(parts.minute),
+        time: parts.hour + ':' + parts.minute
+      };
+    }
+
+    async function loadCandles() {
+      if (busy || cancelled) return;
+
       const creds = loadAlpacaCredentials();
+
       if (!creds?.apiKey || !creds?.apiSecret || !selectedTicker) {
-        setRealChartCandles([]);
+        setChartResult({
+          key: chartKey, candles: [], status: 'empty'
+        });
+
         return;
       }
 
-      try {
-        const barsMap = await getAlpacaIntradayBars(creds, [selectedTicker], dataFeed);
-        if (cancelled) return;
+      busy = true;
 
-        const rawBars = barsMap?.[selectedTicker] || [];
-        if (rawBars.length === 0) {
-          setRealChartCandles([]);
-          return;
+      try {
+        let map = {};
+        let chartFeed = dataFeed.toUpperCase();
+
+        if (chartSession === 'premarket') {
+
+          const now = new Date();
+          const day = easternParts(now).day;
+
+          const noonUtc = new Date(day + 'T12:00:00Z');
+          const offsetMinutes =
+            720 - easternParts(noonUtc).minutes;
+
+          const startMs =
+            Date.parse(day + 'T09:00:00Z') +
+            offsetMinutes * 60000;
+
+          const closeMs = startMs + 30 * 60000;
+
+          const endMs = Math.min(
+            now.getTime(), closeMs - 1000
+          );
+
+          const historical =
+            closeMs <= now.getTime() - 16 * 60000;
+
+          if (endMs > startMs) {
+
+            const range = {
+              start: new Date(startMs).toISOString(),
+              end: new Date(endMs).toISOString()
+            };
+
+            if (historical) {
+              try {
+
+                map = await getAlpacaIntradayBars(
+                  creds,
+                  [selectedTicker],
+                  'sip',
+                  '1Min',
+                  range
+                );
+
+                chartFeed = 'SIP histórico';
+
+              } catch {
+                map = {};
+              }
+            }
+
+            if (!map?.[selectedTicker]?.length) {
+
+              const fallback = historical
+                ? 'iex' : dataFeed;
+
+              map = await getAlpacaIntradayBars(
+                creds,
+                [selectedTicker],
+                fallback,
+                '1Min',
+                range
+              );
+
+              chartFeed = fallback.toUpperCase();
+            }
+          }
+
+        } else {
+
+          map = await getAlpacaIntradayBars(
+            creds,
+            [selectedTicker],
+            dataFeed,
+            '5Min'
+          );
         }
 
-        const timeFmt = new Intl.DateTimeFormat('en-US', {
-          timeZone: 'America/New_York',
-          hour12: false,
-          hour: '2-digit',
-          minute: '2-digit',
-        });
+        if (cancelled) return;
 
-        const recent = rawBars.slice(-32);
-        let cumPV = 0;
-        let cumVol = 0;
+        const today = easternParts(new Date()).day;
 
-        const formatted = recent.map((b) => {
+        const endMinute = chartSession === 'premarket'
+          ? 570 : 960;
+
+        const bars = (map?.[selectedTicker] || [])
+          .filter(b => {
+            const et = easternParts(new Date(b.t));
+
+            return et.day === today &&
+                   et.minutes >= (chartSession === 'premarket' ? 540 : 570) &&
+                   et.minutes < endMinute;
+          })
+          .sort((a,b) => new Date(a.t) - new Date(b.t));
+
+        let cumulativePV = 0;
+        let cumulativeVolume = 0;
+
+        const candles = bars.map(b => {
           const open = Number(b.o || 0);
           const high = Number(b.h || 0);
           const low = Number(b.l || 0);
           const close = Number(b.c || 0);
           const volume = Number(b.v || 0);
+
           const typical = (high + low + close) / 3;
 
-          if (volume > 0) {
-            cumPV += typical * volume;
-            cumVol += volume;
-          }
-          const vwapVal = cumVol > 0 ? cumPV / cumVol : Number(b.vw || close);
-          const hhmm = timeFmt.format(new Date(b.t));
+          cumulativePV += typical * volume;
+          cumulativeVolume += volume;
+
+          const et = easternParts(new Date(b.t));
 
           return {
-            time: hhmm,
-            fullTime: `${hhmm}:00`,
-            open: Number(open.toFixed(2)),
-            high: Number(high.toFixed(2)),
-            low: Number(low.toFixed(2)),
-            close: Number(close.toFixed(2)),
-            vwap: Number(vwapVal.toFixed(2)),
-            volume,
+            time: et.time,
+            fullTime: et.time + ':00',
+            open, high, low, close, volume,
+            vwap: cumulativeVolume > 0
+              ? cumulativePV / cumulativeVolume
+              : close
           };
         });
 
-        setRealChartCandles(formatted);
+        setChartResult({
+          key: chartKey,
+          candles,
+          feed: chartFeed,
+          status: candles.length ? 'ready' : 'empty'
+        });
+
       } catch {
-        if (!cancelled) setRealChartCandles([]);
+        if (!cancelled) {
+          setChartResult({
+            key: chartKey,
+            candles: [],
+            status: 'error'
+          });
+        }
+      } finally {
+        busy = false;
       }
     }
 
-    loadRealCandles();
+    loadCandles();
+
+    const timer = setInterval(loadCandles, 30000);
+
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
-  }, [selectedTicker, dataFeed, isAlpacaConnected]);
+
+  }, [selectedTicker, dataFeed, chartSession, isAlpacaConnected]);
+
+  const realChartCandles = chartResult.key === chartKey
+    ? chartResult.candles
+    : [];
+
 
   const [positions, setPositions] = useState([]);
 
@@ -3196,6 +3611,7 @@ export default function App() {
                 )}
               </section>
 
+              {!selectedSignal ? <div className="p-3 text-xs">Sin señales que cumplan los filtros.</div> : <>
               {/* L02: Niveles clave */}
               <section className={`rounded-xl border p-3 ${cardCls}`}>
                 <button
@@ -3265,12 +3681,67 @@ export default function App() {
                 >
                   <span className="text-[13px] font-bold flex items-center gap-2">
                     <SlidersHorizontal className="w-4 h-4 shrink-0" />
-                    Gráfico del Premarket ({selectedSignal.ticker})
+                    Gráfico de precios ({selectedSignal.ticker})
                   </span>
                   {openL03 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
                 </button>
 
-                {openL03 && <PremarketChart signal={selectedSignal} candlesOverride={realChartCandles} isDark={isDark} />}
+                
+                {openL03 && (
+                  <>
+                    <div className="flex gap-1 mb-2">
+                      {[
+                        ['premarket','Premarket · 1m'],
+                        ['day','Regular · 5m']
+                      ].map(([value,label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          onClick={() => setChartSession(value)}
+                          className={'flex-1 rounded-md border px-2 py-1 text-[11px] font-bold cursor-pointer ' +
+                            (chartSession === value
+                              ? 'bg-[#1D63ED] border-[#1D63ED] text-white'
+                              : isDark
+                                ? 'border-slate-700 text-slate-300'
+                                : 'border-slate-200 text-slate-600')}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {realChartCandles.length > 0 && (
+                      <div className="mb-1 text-[10px] opacity-60">
+                        Fuente: {chartResult.feed}
+                      </div>
+                    )}
+
+                    {realChartCandles.length > 0 ? (
+                      <PremarketChart
+                        key={chartKey}
+                        signal={{
+                          ...selectedSignal,
+                          currentPrice: realChartCandles.at(-1).close,
+                          changePct: selectedSignal.previousClose > 0
+                            ? (realChartCandles.at(-1).close /
+                               selectedSignal.previousClose - 1) * 100
+                            : 0
+                        }}
+                        candlesOverride={realChartCandles}
+                        isDark={isDark}
+                      />
+                    ) : (
+                      <div className="py-8 text-center text-xs opacity-70">
+                        {chartResult.key !== chartKey || chartResult.status === 'loading'
+                          ? 'Cargando gráfico...'
+                          : chartResult.status === 'error'
+                            ? 'No se pudo consultar el gráfico.'
+                            : 'Sin velas disponibles para esta sesión.'}
+                      </div>
+                    )}
+                  </>
+                )}
+
               </section>
 
               {/* L04: Detalles de la Señal */}
@@ -3335,6 +3806,7 @@ export default function App() {
                   </div>
                 )}
               </section>
+              </>}
             </aside>
           )}
 
@@ -3358,7 +3830,7 @@ export default function App() {
                 <div className="mt-2.5">
                   <div className="grid grid-cols-4 gap-2">
                 {marketEtfs.map((etf) => {
-                  const showDashRegular = strictPremarket && sessionMode === 'Premarket';
+                  const showDashRegular = etf.regularPct == null;
                   return (
                     <div key={etf.ticker} className={`rounded-xl border px-3 py-2.5 ${cardCls}`}>
                       <div className="font-extrabold text-[15px] leading-tight">{etf.ticker}</div>
@@ -3368,10 +3840,10 @@ export default function App() {
                           <div className={`text-[10px] ${mutedText}`}>Premarket</div>
                           <div
                             className={`text-xs font-extrabold ${
-                              etf.premarketPct >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                              etf.premarketPct == null ? mutedText : etf.premarketPct >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
                             }`}
                           >
-                            {fmtPct(etf.premarketPct)}
+                            {etf.premarketPct == null ? '—' : fmtPct(etf.premarketPct)}
                           </div>
                         </div>
                         <div className="pl-1.5">
@@ -3476,7 +3948,7 @@ export default function App() {
                 <div
                   className={`rounded-xl border border-dashed py-6 px-4 text-center text-xs ${dividerCls} ${mutedText}`}
                 >
-                  Sin señales que cumplan los filtros actuales de Premarket.
+                  Sin señales que cumplan los filtros actuales.
                 </div>
               ) : (
                 <div className="grid grid-cols-4 gap-2">
@@ -3522,6 +3994,13 @@ export default function App() {
                               <X className="w-3 h-3 stroke-[3]" />
                             </span>
                           )}
+                        </div>
+
+                        <div
+                          className={'text-[11px] font-normal truncate mb-2 ' + mutedText}
+                          title={sig.companyName || ''}
+                        >
+                          {sig.companyName || '—'}
                         </div>
 
                         <div className="flex items-center gap-1.5 mb-2 tabular-nums">
@@ -4248,9 +4727,10 @@ export default function App() {
                         isDark ? 'bg-slate-900/70 border-slate-800' : 'bg-[#F8FAFC] border-[#DCE3EC]'
                       }`}
                     >
-                      <div className="font-bold text-[11px]">Configuración del Escáner (09:15–09:29 ET)</div>
+                      <div className="font-bold text-[11px]">Configuración del Escáner</div>
 
                       <div>
+<label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={continuousScan} onChange={(e) => setContinuousScan(e.target.checked)} className="accent-[#1D63ED]" /> Escaneo continuo hasta las 16:00 ET</label>
                         <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>Universo de escaneo</label>
                         <select
                           value={universe}
@@ -4302,13 +4782,12 @@ export default function App() {
                         </div>
 
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>
-                            Volumen mín.
-                          </label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useMinVolume} onChange={(e) => setUseMinVolume(e.target.checked)} className="accent-[#1D63ED]" /> Volumen mín.</label>
                           <input
                             type="number"
                             step="50000"
                             min="0"
+                            disabled={!useMinVolume}
                             value={minVolume}
                             onChange={(e) => setMinVolume(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4320,13 +4799,12 @@ export default function App() {
                         </div>
 
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>
-                            Vol. rel. (&gt;)
-                          </label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useMinRelVolume} onChange={(e) => setUseMinRelVolume(e.target.checked)} className="accent-[#1D63ED]" /> Vol. rel. (&gt;)</label>
                           <input
                             type="number"
                             step="0.1"
                             min="0"
+                            disabled={!useMinRelVolume}
                             value={minRelVolume}
                             onChange={(e) => setMinRelVolume(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4444,7 +4922,7 @@ export default function App() {
                       }`}
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-[11px]">Motor de Señales (5 activos · Sin Spread)</span>
+                        <span className="font-bold text-[11px]">Motor de Señales (criterios opcionales)</span>
                         <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer">
                           <input
                             type="checkbox"
@@ -4458,10 +4936,11 @@ export default function App() {
 
                       <div className="grid grid-cols-4 gap-2">
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>EMA Ráp.</label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useEmaFast} onChange={(e) => setUseEmaFast(e.target.checked)} className="accent-[#1D63ED]" /> EMA Ráp.</label>
                           <input
                             type="number"
                             min="2"
+                            disabled={!useEmaFast}
                             value={emaFastPeriod}
                             onChange={(e) => setEmaFastPeriod(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4470,10 +4949,11 @@ export default function App() {
                           />
                         </div>
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>EMA Lenta</label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useEmaSlow} onChange={(e) => setUseEmaSlow(e.target.checked)} className="accent-[#1D63ED]" /> EMA Lenta</label>
                           <input
                             type="number"
                             min="5"
+                            disabled={!useEmaSlow}
                             value={emaSlowPeriod}
                             onChange={(e) => setEmaSlowPeriod(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4482,10 +4962,11 @@ export default function App() {
                           />
                         </div>
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>RSI Per.</label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useRsi} onChange={(e) => setUseRsi(e.target.checked)} className="accent-[#1D63ED]" /> RSI Per.</label>
                           <input
                             type="number"
                             min="2"
+                            disabled={!useRsi}
                             value={rsiPeriod}
                             onChange={(e) => setRsiPeriod(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4494,10 +4975,11 @@ export default function App() {
                           />
                         </div>
                         <div>
-                          <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>Mom. Velas</label>
+                          <label className="flex items-center gap-1 text-[10px] font-bold cursor-pointer"><input type="checkbox" checked={useMomentum} onChange={(e) => setUseMomentum(e.target.checked)} className="accent-[#1D63ED]" /> Mom. Velas</label>
                           <input
                             type="number"
                             min="1"
+                            disabled={!useMomentum}
                             value={momentumBars}
                             onChange={(e) => setMomentumBars(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4512,6 +4994,7 @@ export default function App() {
                           <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>RSI Call Mín</label>
                           <input
                             type="number"
+                            disabled={!useRsi}
                             value={rsiBullMin}
                             onChange={(e) => setRsiBullMin(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4523,6 +5006,7 @@ export default function App() {
                           <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>RSI Call Máx</label>
                           <input
                             type="number"
+                            disabled={!useRsi}
                             value={rsiBullMax}
                             onChange={(e) => setRsiBullMax(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4534,6 +5018,7 @@ export default function App() {
                           <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>RSI Put Mín</label>
                           <input
                             type="number"
+                            disabled={!useRsi}
                             value={rsiBearMin}
                             onChange={(e) => setRsiBearMin(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
@@ -4545,6 +5030,7 @@ export default function App() {
                           <label className={`block text-[10px] font-bold mb-1 ${mutedText}`}>RSI Put Máx</label>
                           <input
                             type="number"
+                            disabled={!useRsi}
                             value={rsiBearMax}
                             onChange={(e) => setRsiBearMax(e.target.value)}
                             className={`w-full p-1.5 rounded-lg border text-xs font-semibold ${
